@@ -7,8 +7,9 @@ from app.schemas.analysis import ClipCandidate
 from app.schemas.media import MediaMetadata
 from app.schemas.subtitles import SubtitlePreferences
 from app.schemas.transcription import TranscriptResult, TranscriptWord
+from app.schemas.vertical_layout import VerticalLayout
 from app.schemas.workflow import RenderedClipResult
-from app.utils.subtitle_fonts import resolve_render_font_family
+from app.utils.subtitle_fonts import resolve_ass_font_size, resolve_render_font_family
 from app.utils.output_paths import dated_stage_output_dir, output_url
 
 
@@ -40,6 +41,8 @@ class RenderService:
         transcript: TranscriptResult,
         clips: list[ClipCandidate],
         subtitle_prefs: SubtitlePreferences,
+        vertical_layout: VerticalLayout | None = None,
+        exact_timing: bool = False,
     ) -> list[RenderedClipResult]:
         if not self.ffmpeg_client.is_available():
             raise IntegrationError("ffmpeg is required to render final Shorts clips.")
@@ -52,7 +55,10 @@ class RenderService:
             stage_name="clips",
         )
         clips_dir.mkdir(parents=True, exist_ok=True)
-        layout = self._compute_layout(media_metadata)
+        layout = (
+            {"subtitle_margin_bottom": 10}
+            if vertical_layout else self._compute_layout(media_metadata)
+        )
 
         rendered: list[RenderedClipResult] = []
         for index, clip in enumerate(clips, start=1):
@@ -63,7 +69,7 @@ class RenderService:
             )
             subtitle_path = clips_dir / f"{clip_basename}.ass"
             output_path = clips_dir / f"{clip_basename}.mp4"
-            render_start = max(clip.start - self.WORD_LEAD_IN_SECONDS, 0.0)
+            render_start = clip.start if exact_timing else max(clip.start - self.WORD_LEAD_IN_SECONDS, 0.0)
             render_end = clip.end
             self._write_ass(
                 subtitle_path=subtitle_path,
@@ -71,7 +77,6 @@ class RenderService:
                 clip_start=render_start,
                 clip_end=render_end,
                 subtitle_prefs=subtitle_prefs,
-                layout=layout,
             )
             self._render_video(
                 media_uri=media_uri,
@@ -80,6 +85,7 @@ class RenderService:
                 subtitle_path=subtitle_path,
                 output_path=output_path,
                 layout=layout,
+                vertical_layout=vertical_layout,
             )
             rendered.append(
                 RenderedClipResult(
@@ -105,15 +111,21 @@ class RenderService:
         subtitle_path: Path,
         output_path: Path,
         layout: dict,
+        vertical_layout: VerticalLayout | None = None,
     ) -> None:
         duration = max(end - start, 0.1)
         escaped_subtitle_path = self._escape_filter_path(subtitle_path)
+        fonts_dir = self._escape_filter_path(Path(__file__).resolve().parents[1] / "assets" / "fonts")
+        subtitle_filter = f"subtitles=filename='{escaped_subtitle_path}':fontsdir='{fonts_dir}'"
         video_filter = (
-            "scale=1080:1920:force_original_aspect_ratio=decrease,"
-            f"scale=iw*{self.VIDEO_ZOOM_FACTOR}:ih*{self.VIDEO_ZOOM_FACTOR},"
-            "crop=min(iw\\,1080):ih:(iw-min(iw\\,1080))/2:0,"
-            f"pad=1080:1920:(ow-iw)/2:{layout['video_y']}:color=black,"
-            f"subtitles='{escaped_subtitle_path}'"
+            "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"scale=trunc(iw*{self.VIDEO_ZOOM_FACTOR}/2)*2:trunc(ih*{self.VIDEO_ZOOM_FACTOR}/2)*2,"
+            # Zoom can overflow either dimension; crop before padding, then
+            # center using the actual filtered dimensions rather than metadata.
+            "crop=min(iw\\,1080):min(ih\\,1920):(iw-ow)/2:(ih-oh)/2,"
+            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,"
+            "setsar=1,"
+            f"{subtitle_filter}"
         )
 
         command = [
@@ -125,8 +137,12 @@ class RenderService:
             str(duration),
             "-i",
             media_uri,
-            "-vf",
-            video_filter,
+            *(
+                ["-filter_complex_threads", "1", "-filter_complex",
+                 vertical_layout.filter_graph(subtitle_filter),
+                 "-map", "[portrait]", "-map", "0:a:0?"]
+                if vertical_layout else ["-vf", video_filter]
+            ),
             "-c:v",
             "libx264",
             "-preset",
@@ -149,7 +165,6 @@ class RenderService:
         clip_start: float,
         clip_end: float,
         subtitle_prefs: SubtitlePreferences,
-        layout: dict,
     ) -> None:
         blocks = self._build_word_blocks(
             transcript=transcript,
@@ -167,19 +182,18 @@ class RenderService:
             "",
             "[V4+ Styles]",
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-            self._ass_style_line(subtitle_prefs, layout),
+            self._ass_style_line(subtitle_prefs),
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
         ]
 
-        for block in blocks:
-            events = self._build_block_events(
-                block=block,
-                clip_start=clip_start,
-                highlight_color=subtitle_prefs.highlight_color,
-            )
-            lines.extend(events)
+        if subtitle_prefs.preset == "karaoke":
+            lines.insert(lines.index("[Events]") - 1, self._ass_style_line(subtitle_prefs, backdrop=True))
+
+        for index, block in enumerate(blocks):
+            next_start = blocks[index + 1].start if index + 1 < len(blocks) else clip_end
+            lines.extend(self._build_block_events(block, clip_start, min(block.end, next_start), subtitle_prefs))
 
         subtitle_path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -254,7 +268,7 @@ class RenderService:
                 )
             )
 
-        return [word for word in words if word.word]
+        return sorted((word for word in words if word.word), key=lambda word: word.start)
 
     def _fits_block(
         self,
@@ -269,7 +283,7 @@ class RenderService:
         lines = self._arrange_lines(words, max_chars_per_line)
         return WordBlock(
             start=words[0].start,
-            end=words[-1].end,
+            end=max(word.end for word in words),
             words=words,
             lines=lines,
         )
@@ -304,50 +318,52 @@ class RenderService:
 
     def _build_block_events(
         self,
-        *,
         block: WordBlock,
         clip_start: float,
-        highlight_color: str,
+        block_end: float,
+        prefs: SubtitlePreferences,
     ) -> list[str]:
+        x = prefs.placement.x if prefs.placement else 0.5
+        y = prefs.placement.y if prefs.placement else {
+            "top_center": 0.14, "middle_center": 0.50, "bottom_center": 0.86,
+        }.get(prefs.position, 0.86)
+        placement = rf"{{\an5\q1\pos({round(x * 1080)},{round(y * 1920)})}}"
+        static = prefs.preset == "bold_stroke"
+        active_words = [None] if static else block.words
         events: list[str] = []
-        for index, word in enumerate(block.words):
-            next_start = block.words[index + 1].start if index + 1 < len(block.words) else block.end
-            event_start = max(word.start, block.start)
-            event_end = max(next_start, word.end)
-            ass_text = self._build_highlighted_text(
-                lines=block.lines,
-                active_word=word,
-                highlight_color=highlight_color,
-            )
-            events.append(
-                "Dialogue: 0,"
-                f"{self._format_ass_timestamp(max(event_start - clip_start, 0.0))},"
-                f"{self._format_ass_timestamp(max(event_end - clip_start, 0.0))},"
-                f"Default,,0,0,0,,{{\\an2\\q2}}{ass_text}"
-            )
+        for index, word in enumerate(active_words):
+            begin = word.start if word is not None else block.start
+            finish = min(block_end, active_words[index + 1].start) if index + 1 < len(active_words) else block_end
+            start_time = self._format_ass_timestamp(max(begin - clip_start, 0.0))
+            end_time = self._format_ass_timestamp(max(finish - clip_start, 0.0))
+            if finish <= begin or start_time == end_time:
+                continue
+            if prefs.preset == "karaoke":
+                backdrop = self._build_caption_text(block.lines, word, prefs, backdrop=True)
+                events.append(f"Dialogue: 0,{start_time},{end_time},Backdrop,,0,0,0,,{placement}{backdrop}")
+            text = self._build_caption_text(block.lines, word, prefs)
+            events.append(f"Dialogue: 1,{start_time},{end_time},Default,,0,0,0,,{placement}{text}")
         return events
 
-    def _build_highlighted_text(
+    def _build_caption_text(
         self,
-        *,
         lines: list[list[TranscriptWord]],
-        active_word: TranscriptWord,
-        highlight_color: str,
+        active_word: TranscriptWord | None,
+        prefs: SubtitlePreferences,
+        *,
+        backdrop: bool = False,
     ) -> str:
         rendered_lines: list[str] = []
-        ass_color = self._hex_to_ass_color(highlight_color)
-        highlight_tag = f"{{\\1c{ass_color}\\c{ass_color}\\b1}}"
+        highlight_tag = r"{\3a&H00&}" if backdrop else rf"{{\1c{self._hex_to_ass_color(prefs.highlight_color)}}}"
+        restore_tag = r"{\3a&HFF&}" if backdrop else rf"{{\1c{self._hex_to_ass_color(prefs.fill_color)}}}"
 
         for line in lines:
             tokens: list[str] = []
             for word in line:
-                token = self._escape_ass_text(word.word.strip())
-                if (
-                    word.start == active_word.start
-                    and word.end == active_word.end
-                    and word.word == active_word.word
-                ):
-                    tokens.append(f"{highlight_tag}{token}{{\\rDefault}}")
+                token = word.word.strip()
+                token = self._escape_ass_text(token.upper() if prefs.preset != "custom" else token)
+                if word is active_word and (backdrop or prefs.preset in ("custom", "red_highlight")):
+                    tokens.append(f"{highlight_tag}{token}{restore_tag}")
                 else:
                     tokens.append(token)
             rendered_lines.append(" ".join(tokens))
@@ -378,35 +394,32 @@ class RenderService:
         source_height = video_stream.height if video_stream and video_stream.height else 1080
 
         scale_ratio = min(1080 / source_width, 1920 / source_height)
-        scaled_height = int(source_height * scale_ratio)
+        scaled_height = int(source_height * scale_ratio) // 2 * 2
+        visible_height = min(int(scaled_height * self.VIDEO_ZOOM_FACTOR) // 2 * 2, 1920)
 
         # Keep the video truly centered vertically in the Shorts canvas.
-        video_y = max((1920 - scaled_height) // 2, 0)
+        video_y = max((1920 - visible_height) // 2, 0)
 
         # For bottom-center ASS alignment, MarginV is measured from the bottom.
         # This places the caption slightly above the lower edge of the visible video.
-        subtitle_margin_bottom = max(1920 - (video_y + scaled_height) - 10, 10)
+        subtitle_margin_bottom = max(1920 - (video_y + visible_height) - 10, 10)
 
         return {
             "video_y": video_y,
             "subtitle_margin_bottom": subtitle_margin_bottom,
         }
 
-    def _ass_style_line(self, prefs: SubtitlePreferences, layout: dict) -> str:
-        alignment = 2
-        if prefs.position == "top_center":
-            alignment = 8
-
+    def _ass_style_line(self, prefs: SubtitlePreferences, *, backdrop: bool = False) -> str:
+        family = resolve_render_font_family(prefs.font_family)
+        name = "Backdrop" if backdrop else "Default"
+        fill = "&HFFFFFFFF" if backdrop else self._hex_to_ass_color(prefs.fill_color)
+        outline = self._hex_to_ass_color(prefs.highlight_color).replace("&H00", "&HFF", 1) if backdrop else self._hex_to_ass_color(prefs.stroke_color)
         return (
-            "Style: Default,"
-            f"{resolve_render_font_family(prefs.font_family)},"
-            f"{max(int(prefs.font_size * 0.72), 30)},"
-            f"{self._hex_to_ass_color(prefs.fill_color)},"
-            f"{self._hex_to_ass_color(prefs.highlight_color)},"
-            f"{self._hex_to_ass_color(prefs.stroke_color)},"
-            "&H64000000,"
-            "1,0,0,0,100,100,0,0,1,4,1,"
-            f"{alignment},80,80,{layout['subtitle_margin_bottom']},1"
+            f"Style: {name},{family},"
+            f"{resolve_ass_font_size(prefs.font_size, family)},"
+            f"{fill},{fill},{outline},&HFF000000,"
+            f"{0 if family == 'Anton' else 1},0,0,0,100,100,0,0,"
+            f"{3 if backdrop else 1},{8 if backdrop else 4},0,5,54,54,0,1"
         )
 
     def _format_ass_timestamp(self, seconds: float) -> str:
@@ -420,7 +433,7 @@ class RenderService:
     def _escape_filter_path(self, path: Path) -> str:
         escaped = path.resolve().as_posix().replace("\\", "/")
         escaped = escaped.replace(":", r"\:")
-        escaped = escaped.replace("'", r"\'")
+        escaped = escaped.replace("'", r"'\\\''")
         return escaped
 
     def _escape_ass_text(self, text: str) -> str:

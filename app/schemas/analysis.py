@@ -30,7 +30,7 @@ class AnalyzeRequest(BaseModel):
     language: Optional[str] = None
     min_clip_duration: float = Field(default=15.0, gt=0)
     max_clip_duration: float = Field(default=45.0, gt=0)
-    top_k: int = Field(default=5, ge=1, le=20)
+    top_k: int | None = Field(default=None, ge=1, le=20)
     target_keywords: List[str] = Field(default_factory=list)
     subtitle_prefs: SubtitlePreferences = Field(default_factory=SubtitlePreferences)
 

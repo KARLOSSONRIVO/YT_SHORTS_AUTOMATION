@@ -22,7 +22,7 @@ async def analyze_clips_upload(
     language: str | None = Form(default=None),
     min_clip_duration: float = Form(default=15.0),
     max_clip_duration: float = Form(default=45.0),
-    top_k: int = Form(default=5),
+    top_k: int | None = Form(default=None, ge=1, le=20),
     target_keywords: str = Form(default=""),
     file: UploadFile = File(...),
     pipeline: HighlightPipeline = Depends(get_highlight_pipeline),

@@ -1,11 +1,21 @@
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from app.schemas.transcription import TranscriptResult
 
 
+CaptionPreset = Literal["bold_stroke", "red_highlight", "karaoke", "custom"]
+
+
+class CaptionPlacement(BaseModel):
+    x: float = Field(ge=0.05, le=0.95)
+    y: float = Field(ge=0.05, le=0.95)
+
+
 class SubtitlePreferences(BaseModel):
+    preset: CaptionPreset = "custom"
+    placement: CaptionPlacement | None = None
     font_family: str = "DejaVu Sans"
     font_size: int = 92
     fill_color: str = "#FFFFFF"

@@ -1,4 +1,5 @@
 import logging
+import math
 
 from app.core.concurrency import run_blocking
 from app.core.exceptions import MediaError, ValidationError
@@ -45,6 +46,12 @@ class HighlightPipeline:
             media = await run_blocking(self.metadata_service.read, req.media_uri)
             if not media.has_audio:
                 raise MediaError("Media has no audio stream for clip analysis.")
+        top_k = req.top_k
+        if top_k is None:
+            # Budget roughly one highlight per two minutes of source footage.
+            duration = media.duration_seconds
+            top_k = min(20, max(1, math.ceil(duration / 120))) if math.isfinite(duration) else 1
+
         with stage_timer("media_prep", job_id=req.job_id):
             prepared_media_uri = await run_blocking(self.media_prep_service.prepare, req.media_uri)
         with stage_timer("transcription", job_id=req.job_id):
@@ -65,7 +72,7 @@ class HighlightPipeline:
                 min_duration=req.min_clip_duration,
                 max_duration=req.max_clip_duration,
                 target_keywords=req.target_keywords,
-                top_k=req.top_k,
+                top_k=top_k,
             )
         with stage_timer("scoring", job_id=req.job_id):
             scored_candidates = []
@@ -88,7 +95,8 @@ class HighlightPipeline:
                 candidates=scored_candidates,
                 min_duration=req.min_clip_duration,
                 max_duration=req.max_clip_duration,
-                top_k=req.top_k,
+                top_k=top_k,
+                overlap_threshold=0.25 if req.top_k is None else 0.6,
             )
         with stage_timer("subtitles", job_id=req.job_id):
             subtitles = self.subtitle_formatting_service.build_from_transcript(

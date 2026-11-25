@@ -12,6 +12,7 @@ class ClipRankingService:
         min_duration: float,
         max_duration: float,
         top_k: int,
+        overlap_threshold: float = 0.6,
     ) -> list[ClipCandidate]:
         scored = []
         for candidate in candidates:
@@ -26,7 +27,7 @@ class ClipRankingService:
             scored.append(candidate)
 
         ranked = sorted(scored, key=lambda item: item.scores.total_score, reverse=True)
-        return self._dedupe_overlaps(ranked)[:top_k]
+        return self._dedupe_overlaps(ranked, overlap_threshold)[:top_k]
 
     def _dedupe_overlaps(self, clips: list[ClipCandidate], overlap_threshold: float = 0.6) -> list[ClipCandidate]:
         selected: list[ClipCandidate] = []

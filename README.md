@@ -23,41 +23,12 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
 
-## AI providers
+## Clipping workflow
 
-Story scripts use Pollinations `openai/gpt-5.6-luna`. Scene images use
-Pollinations `flux` directly.
-Narration speech uses Gemini with Pollinations `elevenlabs` (ElevenLabs v3)
-only when Gemini returns HTTP 429.
-
-Set these values in `.env`:
-
-```text
-POLLINATIONS_API_KEY=your-pollinations-secret-key
-PY_WORKER_POLLINATIONS_TEXT_MODEL=openai/gpt-5.6-luna
-PY_WORKER_POLLINATIONS_IMAGE_MODEL=flux
-PY_WORKER_POLLINATIONS_IMAGE_WIDTH=768
-PY_WORKER_POLLINATIONS_IMAGE_HEIGHT=1024
-PY_WORKER_POLLINATIONS_IMAGE_TIMEOUT_SECONDS=300
-PY_WORKER_POLLINATIONS_TTS_MODEL=elevenlabs
-GEMINI_API_KEY=your-gemini-api-key
-```
-
-Pollinations `flux` scene images are requested sequentially at 768×1024 and
-then normalized to the worker's 1080×1920 output frame. Pollinations usage
-consumes Pollen according to the account's available tier or paid balance.
-
-If Gemini narration returns HTTP 429 and Pollinations is configured, the
-worker sends the narration to ElevenLabs v3 with a named narrator selected
-from the script and inline emotional delivery tags. The configured speaking
-rate, deterministic seed, and reference-matched loudness processing are kept.
-Other Gemini errors do not trigger this fallback. Pollinations currently marks
-ElevenLabs v3 as paid-only, so it requires paid Pollen.
-
-The worker sends story JSON requests to Pollinations' OpenAI-compatible
-`/chat/completions` endpoint using the configured text model. The legacy Groq
-client remains available for older configurations but is no longer selected
-for Python-worker story generation.
+The worker supports source-video transcription, highlight detection, captions,
+and vertical clip rendering. Story, narration, image, animation, music, and
+Reddit generation endpoints have been removed from the active API.
+No text, image, or speech generation API keys are needed for clipping.
 
 ## Docker
 
