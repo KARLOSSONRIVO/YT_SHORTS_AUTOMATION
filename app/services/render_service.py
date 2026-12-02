@@ -1,6 +1,11 @@
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 import random
+import re
+from tempfile import TemporaryDirectory
+
+from PIL import Image, ImageDraw, ImageFont
 
 from app.core.exceptions import IntegrationError
 from app.schemas.analysis import ClipCandidate
@@ -128,34 +133,85 @@ class RenderService:
             f"{subtitle_filter}"
         )
 
-        command = [
-            "ffmpeg",
-            "-y",
-            "-ss",
-            str(start),
-            "-t",
-            str(duration),
-            "-i",
-            media_uri,
-            *(
-                ["-filter_complex_threads", "1", "-filter_complex",
-                 vertical_layout.filter_graph(subtitle_filter),
-                 "-map", "[portrait]", "-map", "0:a:0?"]
-                if vertical_layout else ["-vf", video_filter]
-            ),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-            str(output_path),
-        ]
-        self.ffmpeg_client.run(command)
+        title = vertical_layout.title if vertical_layout else None
+        with (TemporaryDirectory(dir=output_path.parent) if title else nullcontext()) as temp_dir:
+            command = ["ffmpeg", "-y", "-ss", str(start), "-t", str(duration), "-i", media_uri]
+            portrait_filters = subtitle_filter
+            if title and temp_dir is not None and vertical_layout:
+                title_path = Path(temp_dir) / "title.png"
+                width, height = self._write_title_card(title, title_path)
+                command.extend(["-i", str(title_path)])
+                position = vertical_layout.title_placement
+                center_x = position.x * 1080 if position else 540
+                center_y = position.y * 1920 if position else (640 if vertical_layout.mode == "split" else 960)
+                left = round(max(0, min(1080 - width, center_x - width / 2)))
+                top = round(max(0, min(1920 - height, center_y - height / 2)))
+                portrait_filters += f"[captioned];[captioned][1:v]overlay={left}:{top}"
+
+            if vertical_layout:
+                command.extend([
+                    "-filter_complex_threads", "1", "-filter_complex",
+                    vertical_layout.filter_graph(portrait_filters),
+                    "-map", "[portrait]", "-map", "0:a:0?",
+                ])
+            else:
+                command.extend(["-vf", video_filter])
+            command.extend([
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-c:a", "aac", "-movflags", "+faststart", str(output_path),
+            ])
+            self.ffmpeg_client.run(command)
+
+    def _write_title_card(self, title: str, path: Path) -> tuple[int, int]:
+        # Match the editor's title card on the 1080 × 1920 frame.
+        assets = Path(__file__).resolve().parents[1] / "assets"
+        font_file = assets / "fonts" / "DejaVuSans-Bold.ttf"
+        skull = "\U0001f480"
+        runs = re.split(r"(\U0001f480)[\ufe0e\ufe0f]?", title)
+        font_size = 64
+        max_text_width = 932
+        font = ImageFont.truetype(str(font_file), font_size)
+
+        def advance(run: str) -> float:
+            return font_size if run == skull else font.getlength(run)
+
+        text_width = sum(advance(run) for run in runs)
+        if text_width > max_text_width:
+            font_size = int(font_size * max_text_width / text_width)
+            font = ImageFont.truetype(str(font_file), font_size)
+
+        positions = []
+        x = 0.0
+        emoji_top = -round(font_size * 0.85)
+        for run in filter(None, runs):
+            if run == skull:
+                bounds = (0, emoji_top, font_size, emoji_top + font_size)
+            else:
+                bounds = font.getbbox(run, anchor="ls")
+            positions.append((run, round(x), bounds))
+            x += advance(run)
+
+        left = min(x + box[0] for _, x, box in positions)
+        right = max(x + box[2] for _, x, box in positions)
+        top = min(box[1] for _, _, box in positions)
+        bottom = max(box[3] for _, _, box in positions)
+        image = Image.new("RGBA", (right - left + 40, bottom - top + 24))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((0, 0, image.width - 1, image.height - 1), radius=16, fill="white")
+        baseline = 12 - top
+        emoji = None
+        if skull in runs:
+            # The bundled Microsoft Fluent Emoji artwork keeps the export independent of system fonts.
+            with Image.open(assets / "emoji" / "skull.png") as source:
+                emoji = source.convert("RGBA").resize((font_size, font_size), Image.Resampling.LANCZOS)
+        for run, run_x, _ in positions:
+            origin_x = 20 - left + run_x
+            if run == skull and emoji is not None:
+                image.alpha_composite(emoji, (origin_x, baseline + emoji_top))
+            else:
+                draw.text((origin_x, baseline), run, font=font, fill="black", anchor="ls")
+        image.save(path)
+        return image.size
 
     def _write_ass(
         self,

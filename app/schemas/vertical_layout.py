@@ -1,6 +1,8 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
+
+from app.schemas.subtitles import CaptionPlacement
 
 
 class SourceCrop(BaseModel):
@@ -28,6 +30,10 @@ class VerticalLayout(BaseModel):
     mode: Literal["split", "facecam", "gameplay"]
     gameplay: SourceCrop
     camera: SourceCrop | None = None
+    title: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80, pattern=r"^[^\r\n]+$")
+    ] | None = None
+    title_placement: CaptionPlacement | None = Field(default=None, alias="titlePlacement")
 
     @model_validator(mode="after")
     def check_camera(self):
@@ -35,7 +41,7 @@ class VerticalLayout(BaseModel):
             raise ValueError("This layout requires a camera crop.")
         return self
 
-    def filter_graph(self, subtitle_filter: str) -> str:
+    def filter_graph(self, output_filters: str) -> str:
         if self.mode == "gameplay" or self.camera is None:
             layers = f"[0:v]{self.gameplay.filters(1080, 1920)},"
         elif self.mode == "split":
@@ -52,4 +58,4 @@ class VerticalLayout(BaseModel):
                 f"[cam]{self.camera.filters(378, 250)}[inset];"
                 "[base][inset]overlay=36:36,"
             )
-        return f"{layers}{subtitle_filter}[portrait]"
+        return f"{layers}{output_filters}[portrait]"

@@ -153,8 +153,15 @@ def test_render_produces_shorts_frame_with_subtitles(tmp_path: Path, size):
     assert "#dimensions 0: 1080x1920" in decoded.stdout
     assert "#sar 0: 1/1" in decoded.stdout
 
-@pytest.mark.parametrize("mode", ["gameplay", "split", "facecam"])
-def test_vertical_layout_places_camera_and_preserves_audio(tmp_path: Path, mode):
+@pytest.mark.parametrize(("mode", "title", "title_placement"), [
+    ("gameplay", None, None),
+    ("split", None, None),
+    ("facecam", None, None),
+    ("gameplay", "It's an unboxing", None),
+    ("split", "It's an unboxing \U0001f480", None),
+    ("split", "It's an unboxing \U0001f480", {"x": 0.64, "y": 0.55}),
+])
+def test_vertical_layout_places_camera_and_preserves_audio(tmp_path: Path, mode, title, title_placement):
     ffmpeg = os.environ.get("FFMPEG_BINARY") or shutil.which("ffmpeg")
     if not ffmpeg:
         pytest.skip("FFmpeg is required for the render integration test")
@@ -177,6 +184,8 @@ def test_vertical_layout_places_camera_and_preserves_audio(tmp_path: Path, mode)
         mode=mode,
         gameplay=SourceCrop(x=0, y=0, width=0.5, height=1),
         camera=SourceCrop(x=0.5, y=0, width=0.5, height=1),
+        title=title,
+        titlePlacement=title_placement,
     )
     RenderService(TestFFmpeg(), str(tmp_path))._render_video(
         media_uri=str(source), start=0, end=0.5, subtitle_path=subtitles,
@@ -192,6 +201,32 @@ def test_vertical_layout_places_camera_and_preserves_audio(tmp_path: Path, mode)
         index = (y * 1080 + x) * 3
         red, _, blue = frame[index:index + 3]
         assert (blue > red) == is_camera
+
+    if title:
+        end_frame = subprocess.check_output([
+            ffmpeg, "-loglevel", "error", "-ss", "0.4", "-i", str(output), "-frames:v", "1",
+            "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+        ])
+        center_x = round(1080 * title_placement["x"]) if title_placement else 540
+        center_y = round(1920 * title_placement["y"]) if title_placement else (640 if mode == "split" else 960)
+        for rendered_frame in (frame, end_frame):
+            row = (center_y * 1080 + center_x - 100) * 3
+            channels = rendered_frame[row:row + 200 * 3]
+            pixels = list(zip(channels[::3], channels[1::3], channels[2::3]))
+            assert sum(min(pixel) >= 230 for pixel in pixels) >= 20
+            assert sum(max(pixel) <= 25 for pixel in pixels) >= 20
+            if "\U0001f480" in title:
+                # The light purple skull pixels distinguish the emoji from a black-and-white glyph.
+                start = (center_y - 32) * 1080 * 3
+                stop = (center_y + 32) * 1080 * 3
+                band = rendered_frame[start:stop]
+                assert sum(
+                    red >= 135 and green >= 110 and 12 <= blue - green <= 70
+                    for red, green, blue in zip(band[::3], band[1::3], band[2::3])
+                ) >= 30
+            if title_placement:
+                above_split_seam = (632 * 1080 + 540) * 3
+                assert rendered_frame[above_split_seam + 2] > rendered_frame[above_split_seam]
 
     audio = subprocess.check_output([
         ffmpeg, "-loglevel", "error", "-i", str(output), "-map", "0:a:0",
